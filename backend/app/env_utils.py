@@ -42,6 +42,15 @@ DEFAULT_STEAM_PATHS = [
 
 CS2_RELATIVE = Path("steamapps") / "common" / "Counter-Strike Global Offensive" / "game" / "bin" / "win64" / "cs2.exe"
 
+LINUX_STEAM_PATHS = [
+    Path.home() / ".steam" / "steam",
+    Path.home() / ".local" / "share" / "Steam",
+    Path("/usr/share/steam"),
+    Path("/opt/steam"),
+]
+
+LINUX_CS2_RELATIVE = Path("steamapps") / "common" / "Counter-Strike Global Offensive" / "game" / "bin" / "linuxsteamrt64" / "cs2"
+
 
 def _steam_install_from_registry() -> Optional[Path]:
     if winreg is None:
@@ -101,12 +110,16 @@ def _candidate_steam_roots() -> list[Path]:
             seen.add(rp)
             out.append(p)
 
-    add(_steam_install_from_registry())
-    for base in DEFAULT_STEAM_PATHS:
-        add(base)
-    pf = os.environ.get("ProgramFiles(x86)") or os.environ.get("ProgramFiles")
-    if pf:
-        add(Path(pf) / "Steam")
+    if sys.platform == "linux":
+        for base in LINUX_STEAM_PATHS:
+            add(base)
+    else:
+        add(_steam_install_from_registry())
+        for base in DEFAULT_STEAM_PATHS:
+            add(base)
+        pf = os.environ.get("ProgramFiles(x86)") or os.environ.get("ProgramFiles")
+        if pf:
+            add(Path(pf) / "Steam")
 
     for root in list(out):
         for lib in _library_roots_from_vdf(root):
@@ -189,9 +202,10 @@ def save_config(cfg: AppConfig) -> None:
 
 
 def detect_cs2_path() -> Optional[str]:
-    """在 Steam 主库、libraryfolders.vdf 及常见盘符下查找 cs2.exe。"""
+    """在 Steam 主库、libraryfolders.vdf 及常见路径下查找 CS2 可执行文件。"""
+    cs2_relative = LINUX_CS2_RELATIVE if sys.platform == "linux" else CS2_RELATIVE
     for base in _candidate_steam_roots():
-        candidate = base / CS2_RELATIVE
+        candidate = base / cs2_relative
         if candidate.is_file():
             return str(candidate)
     return None

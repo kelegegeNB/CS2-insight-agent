@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -114,21 +115,6 @@ async def _enqueue_demo_path(path: Path) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """
-    仅初始化 DB 与 DemoWatcher 实例（不启动 watchdog Observer，也不做启动时扫描）。
-
-    **为什么不再自动扫描**：watchdog Observer 会在目录出现新 .dem 时立刻触发
-    ``_enqueue_demo_path``，其中包含 ``get_demo_match_summary`` 的轻量解析，以及
-    若配置了 ``expected_parse_players``，会在入库流程内 **await**
-    ``_auto_tag_library_demo_for_expected_players``，用 roster 同步写好库内展示名（不做高光解析），
-    避免列表先显示文件名再异步更名。录制期我们会 ``shutil.copy2`` 一个 ``_insight_<uuid>.dem`` 到
-    CS2 的 ``csgo/``；若用户的监听目录与 ``csgo/`` 有重叠（常见：就是把 CS2 的
-    replay 目录作为监听目录），**每次录制都会在后台触发入库与轻量读盘**（记分板
-    元数据等），仍可能与录制争用磁盘；历史上还曾叠加「名单自动深度解析」加重负载，
-    故默认不在启动时全量扫描。
-    保留 ``DemoWatcher`` 实例只是为 ``POST /api/demos/scan`` 这一条手动扫描接口
-    服务；页面上改为用户点"刷新"按钮时主动扫描。
-    """
     global demo_watcher
     await demo_db.init_db()
     cfg = load_config()
@@ -136,7 +122,15 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
-        pass
+        if demo_watcher is not None:
+            try:
+                await demo_watcher.stop()
+            except Exception:
+                logger.exception("Failed to stop demo watcher during shutdown")
+        try:
+            await demo_db.close()
+        except Exception:
+            logger.exception("Failed to close DB connection during shutdown")
 
 
 app = FastAPI(title="CS2 Insight Agent", version="1.0.0", lifespan=lifespan)
@@ -144,7 +138,7 @@ app = FastAPI(title="CS2 Insight Agent", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -160,8 +154,16 @@ async def log_unhandled_http_errors(request: Request, call_next):
 
 UPLOAD_DIR = Path(tempfile.gettempdir()) / "cs2_insight_demos"
 UPLOAD_DIR.mkdir(exist_ok=True)
+MAX_UPLOAD_SIZE = 2 * 1024 * 1024 * 1024  # 2 GB
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_upload_filename(raw_name: str) -> str:
+    name = Path(raw_name).name
+    if not name or name.startswith(".") or "/" in name or "\\" in name:
+        raise HTTPException(400, f"不安全的文件名: {raw_name!r}")
+    return name
 
 
 def _resolve_web_dist_dir() -> Optional[Path]:
@@ -249,14 +251,17 @@ def _lookup_roster_user_id(roster: list[dict], spectator_name: Optional[str]) ->
 
 
 def resolve_uploaded_demo_path(p: str) -> Path:
-    """接受绝对路径或仅文件名（相对 ``UPLOAD_DIR``）。"""
     raw = (p or "").strip()
     if not raw:
         raise HTTPException(400, "Demo 路径为空")
     cand = Path(raw)
     if cand.is_file():
-        return cand.resolve()
-    dest = (UPLOAD_DIR / cand.name).resolve()
+        resolved = cand.resolve()
+        if UPLOAD_DIR in resolved.parents or resolved.parent == UPLOAD_DIR:
+            return resolved
+        raise HTTPException(403, "无权访问该路径")
+    safe = _safe_upload_filename(raw)
+    dest = (UPLOAD_DIR / safe).resolve()
     if dest.is_file():
         return dest
     raise HTTPException(404, f"未找到 Demo 文件: {raw}")
@@ -500,9 +505,10 @@ def detect_cs2_save():
     """扫描本机 Steam 库并写入 cs2-insight.config.json 中的 cs2_path。"""
     path = detect_cs2_path()
     if not path:
+        cs2_name = "cs2" if sys.platform == "linux" else "cs2.exe"
         raise HTTPException(
             404,
-            "未找到 CS2（cs2.exe）。请确认已安装游戏，或在侧栏手动填写 cs2.exe 的完整路径。",
+            f"未找到 CS2（{cs2_name}）。请确认已安装游戏，或在侧栏手动填写 {cs2_name} 的完整路径。",
         )
     cfg = load_config()
     cfg.cs2_path = path
@@ -613,12 +619,26 @@ class ParseRequest(BaseModel):
 
 @app.post("/api/demo/upload")
 async def upload_demo(file: UploadFile = File(...)):
-    if not file.filename or not file.filename.endswith(".dem"):
+    if not file.filename or not file.filename.lower().endswith(".dem"):
         raise HTTPException(400, "Only .dem files are accepted")
 
-    dest = UPLOAD_DIR / file.filename
+    safe_name = _safe_upload_filename(file.filename)
+    dest = UPLOAD_DIR / safe_name
+    total = 0
     with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UPLOAD_SIZE:
+                f.close()
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
+                raise HTTPException(400, "文件大小超过限制")
+            f.write(chunk)
 
     players, match_meta = await _safe_upload_demo_meta(dest)
     return {
@@ -631,16 +651,29 @@ async def upload_demo(file: UploadFile = File(...)):
 
 @app.post("/api/demo/upload-multiple")
 async def upload_demos(files: Annotated[list[UploadFile], File()]):
-    """一次上传多个 .dem，返回与单文件 upload 相同结构的数组。"""
     if not files:
         raise HTTPException(400, "请至少选择一个文件")
     out: list[dict] = []
     for file in files:
         if not file.filename or not str(file.filename).lower().endswith(".dem"):
             raise HTTPException(400, f"仅接受 .dem 文件: {file.filename!r}")
-        dest = UPLOAD_DIR / file.filename
+        safe_name = _safe_upload_filename(file.filename)
+        dest = UPLOAD_DIR / safe_name
+        total = 0
         with dest.open("wb") as f:
-            shutil.copyfileobj(file.file, f)
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_SIZE:
+                    f.close()
+                    try:
+                        dest.unlink()
+                    except OSError:
+                        pass
+                    raise HTTPException(400, f"文件 {safe_name} 大小超过限制")
+                f.write(chunk)
         players, match_meta = await _safe_upload_demo_meta(dest)
         out.append(
             {
@@ -1026,9 +1059,10 @@ async def start_recording(req: RecordRequest):
     obs_cfg = merge_obs_for_connection(req.obs, cfg.obs)
 
     if not cfg.cs2_path:
+        cs2_name = "cs2" if sys.platform == "linux" else "cs2.exe"
         raise HTTPException(
             400,
-            "未配置 CS2 路径且自动探测失败。请在左侧「CS2 路径」中填写 cs2.exe 完整路径，或点击「自动探测」。",
+            f"未配置 CS2 路径且自动探测失败。请在左侧「CS2 路径」中填写 {cs2_name} 完整路径，或点击「自动探测」。",
         )
     _raise_if_cs2_already_running()
 
@@ -1182,9 +1216,10 @@ async def start_batch_recording(req: BatchRecordRequest):
     cfg = ensure_cs2_path(cfg)
     obs_cfg = merge_obs_for_connection(req.obs, cfg.obs)
     if not cfg.cs2_path:
+        cs2_name = "cs2" if sys.platform == "linux" else "cs2.exe"
         raise HTTPException(
             400,
-            "未配置 CS2 路径且自动探测失败。请在左侧「CS2 路径」中填写 cs2.exe 完整路径，或点击「自动探测」。",
+            f"未配置 CS2 路径且自动探测失败。请在左侧「CS2 路径」中填写 {cs2_name} 完整路径，或点击「自动探测」。",
         )
     _raise_if_cs2_already_running()
 
@@ -1313,17 +1348,87 @@ def index():
     return FileResponse(str(WEB_DIST_DIR / "index.html"))
 
 
+# ── 视频片段管理 API ────────────────────────────────────────────────────────
+
+@app.get("/api/clips")
+def api_list_clips():
+    from .video_processor import list_clips
+    return {"clips": list_clips()}
+
+
+@app.get("/api/clips/{filename}")
+def api_get_clip(filename: str):
+    from .video_processor import get_clips_dir
+    safe = Path(filename).name
+    if not safe.lower().endswith((".mp4", ".mkv", ".mov", ".flv", ".webm")):
+        raise HTTPException(400, "不支持的文件类型")
+    clips_dir = get_clips_dir()
+    target = clips_dir / safe
+    if not target.is_file():
+        raise HTTPException(404, "文件不存在")
+    resolved = target.resolve()
+    if not str(resolved).startswith(str(clips_dir.resolve())):
+        raise HTTPException(403, "无权访问")
+    return FileResponse(
+        str(target),
+        media_type="video/mp4" if safe.lower().endswith(".mp4") else "application/octet-stream",
+        filename=safe,
+    )
+
+
+@app.delete("/api/clips/{filename}")
+def api_delete_clip(filename: str):
+    from .video_processor import delete_clip
+    ok = delete_clip(filename)
+    if not ok:
+        raise HTTPException(404, "文件不存在或删除失败")
+    return {"status": "ok"}
+
+
+@app.post("/api/clips/convert")
+async def api_convert_to_mp4(req: dict = Body(...)):
+    source_path = req.get("source_path", "").strip()
+    if not source_path:
+        raise HTTPException(400, "source_path 为空")
+    from .video_processor import convert_to_mp4, check_ffmpeg
+    if not check_ffmpeg():
+        raise HTTPException(503, "ffmpeg 未安装")
+    source = Path(source_path)
+    if not source.is_file():
+        raise HTTPException(404, f"源文件不存在: {source_path}")
+    mp4 = await convert_to_mp4(source)
+    if not mp4:
+        raise HTTPException(500, "转码失败")
+    return {"status": "ok", "mp4_path": str(mp4), "mp4_filename": mp4.name}
+
+
+@app.get("/api/clips/{filename}/thumbnail")
+async def api_clip_thumbnail(filename: str, at: float = Query(default=1.0)):
+    from .video_processor import generate_thumbnail, get_clips_dir, check_ffmpeg
+    if not check_ffmpeg():
+        raise HTTPException(503, "ffmpeg 未安装")
+    safe = Path(filename).name
+    clips_dir = get_clips_dir()
+    source = clips_dir / safe
+    if not source.is_file():
+        raise HTTPException(404, "文件不存在")
+    thumb = await generate_thumbnail(source, at_sec=max(0.0, at))
+    if not thumb or not thumb.is_file():
+        raise HTTPException(500, "缩略图生成失败")
+    return FileResponse(str(thumb), media_type="image/jpeg")
+
+
 @app.get("/{path:path}")
 def spa_fallback(path: str):
-    # API 路径保持 404/原路由处理，不进入前端 fallback。
     if path.startswith("api/"):
         raise HTTPException(404, "Not Found")
     if WEB_DIST_DIR is None:
         raise HTTPException(404, "Not Found")
 
     candidate = (WEB_DIST_DIR / path).resolve()
-    if candidate.is_file() and WEB_DIST_DIR in candidate.parents:
+    if not str(candidate).startswith(str(WEB_DIST_DIR.resolve())):
+        raise HTTPException(403, "Forbidden")
+    if candidate.is_file():
         return FileResponse(str(candidate))
 
-    # React/Vite SPA 刷新子路由时回退到 index.html。
     return FileResponse(str(WEB_DIST_DIR / "index.html"))

@@ -15,6 +15,7 @@ import {
   FolderOpen,
   ScanSearch,
   Users,
+  Film,
 } from "lucide-react";
 
 const PROVIDER_PRESETS = {
@@ -54,6 +55,7 @@ export default function Sidebar({
   expectedParsePlayersText = "",
   onExpectedParsePlayersTextChange,
   onSaveExpectedParsePlayers,
+  onNavigate,
 }) {
   const [obsOpen, setObsOpen] = useState(true);
   const [cs2Open, setCs2Open] = useState(true);
@@ -118,16 +120,16 @@ export default function Sidebar({
   const isLocal = currentPreset?.local ?? false;
 
   return (
-    <aside className="w-72 bg-cs2-bg-sidebar border-r border-cs2-border flex flex-col overflow-y-auto shrink-0">
+    <aside className="w-72 bg-cs2-bg-sidebar border-r border-cs2-border/60 flex flex-col overflow-y-auto shrink-0">
       {/* Logo */}
-      <div className="px-4 py-5 border-b border-cs2-border">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded bg-cs2-orange/20 flex items-center justify-center">
-            <Monitor className="w-4 h-4 text-cs2-orange" />
+      <div className="px-4 py-5 border-b border-cs2-border/60">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cs2-orange/25 to-cs2-orange/5 flex items-center justify-center shadow-lg shadow-cs2-orange/10">
+            <Monitor className="w-4.5 h-4.5 text-cs2-orange" />
           </div>
           <div>
-            <div className="text-sm font-bold tracking-wide">CS2 洞察</div>
-            <div className="text-[10px] text-cs2-text-secondary font-mono tracking-widest">智能体 v1.1.1</div>
+            <div className="text-sm font-extrabold tracking-wide text-white">CS2 洞察</div>
+            <div className="text-[10px] text-cs2-text-secondary font-mono tracking-[0.15em]">智能体 v1.0.1</div>
           </div>
         </div>
       </div>
@@ -516,7 +518,15 @@ export default function Sidebar({
       )}
 
       <div className="mt-auto px-4 py-4 border-t border-cs2-border">
-        <div className="text-[10px] text-cs2-text-secondary font-mono text-center">
+        <button
+          type="button"
+          onClick={() => onNavigate?.("clips")}
+          className="flex w-full items-center gap-2 rounded-lg border border-cs2-border bg-cs2-bg-input px-3 py-2.5 text-xs text-zinc-400 transition-all hover:border-cs2-orange/30 hover:text-cs2-orange"
+        >
+          <Film className="h-3.5 w-3.5" />
+          视频片段
+        </button>
+        <div className="mt-3 text-[10px] text-cs2-text-secondary font-mono text-center">
           CS2 洞察智能体 &copy; 2026
         </div>
       </div>

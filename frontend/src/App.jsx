@@ -2,6 +2,7 @@ import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import axios from "axios";
 import Sidebar from "./components/Sidebar";
 import DemoUpload from "./components/DemoUpload";
+import ClipsPanel from "./components/ClipsPanel";
 import PlayerSelect from "./components/PlayerSelect";
 import MatchScoreboard from "./components/MatchScoreboard";
 import ClipList from "./components/ClipList";
@@ -19,14 +20,14 @@ import {
   Package,
   RefreshCw,
   Loader2,
-  FolderSync,
+  FolderSearch,
   Trash2,
   RotateCw,
   ChevronLeft,
   ChevronRight,
   Pencil,
   Search,
-  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   X,
 } from "lucide-react";
@@ -113,7 +114,7 @@ function RecordingBlockedDialog({ message, onClose }) {
 
         <div className="flex items-start gap-3 border-b border-white/10 px-5 py-4">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-cs2-orange/30 bg-cs2-orange/10 text-cs2-orange">
-            <ShieldAlert className="h-5 w-5" />
+            <ShieldCheck className="h-5 w-5" />
           </div>
           <div className="min-w-0 pr-7">
             <h2 id="recording-blocked-title" className="text-sm font-bold text-white">
@@ -200,6 +201,7 @@ function buildBatchGroupsFromQueue(queue, globalPacing = {}) {
 
 export default function App() {
   const [aiMode, setAiMode] = useState(false);
+  const [activeView, setActiveView] = useState("library");
   const [obsConfig, setObsConfig] = useState({ host: "localhost", port: 4455, password: "" });
   /** 服务器是否已有 OBS 密码（GET /api/config 返回脱敏或本地刚保存成功） */
   const [obsHasSavedPassword, setObsHasSavedPassword] = useState(false);
@@ -445,6 +447,8 @@ export default function App() {
     let cancelled = false;
     let es = null;
     let debounce = null;
+    let reconnectDelay = 1000;
+    const MAX_RECONNECT_DELAY = 30000;
     const scheduleRefresh = () => {
       if (cancelled) return;
       window.clearTimeout(debounce);
@@ -460,6 +464,9 @@ export default function App() {
         return;
       }
       es.addEventListener("library", scheduleRefresh);
+      es.onopen = () => {
+        reconnectDelay = 1000;
+      };
       es.onerror = () => {
         if (cancelled) return;
         try {
@@ -468,7 +475,11 @@ export default function App() {
           /* ignore */
         }
         es = null;
-        if (!cancelled) window.setTimeout(connect, 4000);
+        if (!cancelled) {
+          const delay = reconnectDelay;
+          reconnectDelay = Math.min(reconnectDelay * 2, MAX_RECONNECT_DELAY);
+          window.setTimeout(connect, delay);
+        }
       };
     };
     connect();
@@ -1348,8 +1359,8 @@ export default function App() {
   return (
     <div className="relative flex h-screen overflow-hidden bg-cs2-bg-dark">
       {libraryLoadingOverlay && (
-        <div className="absolute inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-[1px]">
-          <div className="flex items-center gap-3 rounded-lg border border-white/10 bg-cs2-bg-card px-4 py-3 shadow-2xl">
+        <div className="absolute inset-0 z-[70] flex items-center justify-center bg-black/60 glass-effect">
+          <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-cs2-bg-card px-5 py-3.5 shadow-2xl animate-scale-in">
             <Loader2 className="h-5 w-5 animate-spin text-cs2-orange" />
             <p className="text-sm font-medium text-zinc-200">{libraryLoadingText}</p>
           </div>
@@ -1381,11 +1392,18 @@ export default function App() {
         expectedParsePlayersText={expectedParsePlayersText}
         onExpectedParsePlayersTextChange={setExpectedParsePlayersText}
         onSaveExpectedParsePlayers={handleSaveExpectedParsePlayers}
+        onNavigate={setActiveView}
       />
 
       <main className="flex flex-1 flex-col overflow-hidden">
-        {hasDemos && (
-          <header className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-cs2-bg-dark/90 px-4 py-2.5 backdrop-blur-md sm:px-5">
+        {activeView === "clips" ? (
+          <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
+            <ClipsPanel />
+          </div>
+        ) : (
+          <>
+          {hasDemos && (
+          <header className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-cs2-bg-dark/80 glass-effect px-4 py-2.5 sm:px-5">
             <p className="min-w-0 truncate text-[11px] text-zinc-500">
               <span className="font-mono text-zinc-400">{uploadedDemos.length}</span> 个 Demo 已导入
             </p>
@@ -1425,7 +1443,7 @@ export default function App() {
         )}
 
         <div className="flex-1 space-y-5 overflow-y-auto px-4 pb-6 pt-3 sm:px-5 sm:pt-4">
-          <section className="rounded-lg border border-white/10 bg-cs2-bg-card p-3">
+          <section className="rounded-xl border border-white/[0.06] bg-cs2-bg-card p-3.5">
             <div className="mb-2 flex items-center justify-between">
               <h3 className="text-xs font-semibold text-zinc-300">本地 Demo 库</h3>
               <div className="flex max-w-[min(100%,28rem)] flex-wrap items-center justify-end gap-1">
@@ -1435,7 +1453,7 @@ export default function App() {
                   className="inline-flex items-center gap-1 rounded border border-cs2-border bg-cs2-bg-input px-2 py-1 text-[10px] font-semibold hover:border-cs2-orange/50 disabled:opacity-50"
                   onClick={() => void handleScanDemos()}
                 >
-                  <FolderSync className={`h-3 w-3 ${libraryLoading ? "animate-spin" : ""}`} />
+                  <FolderSearch className={`h-3 w-3 ${libraryLoading ? "animate-spin" : ""}`} />
                   刷新
                 </button>
                 <button
@@ -1842,6 +1860,8 @@ export default function App() {
               )
             )}
           />
+        )}
+        </>
         )}
       </main>
 
