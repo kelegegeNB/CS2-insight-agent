@@ -1,4 +1,4 @@
-import { Flame, Skull, Check, Clapperboard, Film } from "lucide-react";
+import { Flame, Skull, Check, Video, Film } from "lucide-react";
 import { describeTag } from "../utils/tagDescriptions";
 
 const CATEGORY_CONFIG = {
@@ -17,7 +17,7 @@ const CATEGORY_CONFIG = {
     label: "下饭",
   },
   meme_death: {
-    icon: Clapperboard,
+    icon: Video,
     color: "text-fuchsia-400",
     bgColor: "bg-fuchsia-500/10",
     borderColor: "border-fuchsia-500/35",
@@ -109,7 +109,7 @@ export default function ClipCard({
     victimsList.length > 0;
 
   const hasAiScore = normalizeAiScore(clip.ai_score) != null;
-  const aiCommentary = String(clip.ai_commentary ?? "").trim();
+  const aiCommentary = String(clip.ai_commentary ?? clip.ai_comment ?? "").trim();
 
   const hasScore = clip.score_own != null && clip.score_opp != null;
 
@@ -130,13 +130,13 @@ export default function ClipCard({
           onToggle(clip.client_clip_uid);
         }
       }}
-      className={`group relative rounded-xl border transition-all duration-200 bg-cs2-bg-card ${
+      className={`group relative rounded-xl border transition-all duration-200 bg-cs2-bg-card card-hover ${
         inQueue
           ? "cursor-not-allowed border-white/[0.06] opacity-[0.72]"
-          : `cursor-pointer hover:shadow-lg ${
+          : `cursor-pointer ${
               selected
-                ? "border-cs2-orange shadow-lg shadow-cs2-orange/10"
-                : "border-cs2-border hover:border-cs2-border"
+                ? "border-cs2-orange shadow-lg shadow-cs2-orange/10 animate-scale-in"
+                : "border-cs2-border"
             }`
       }`}
     >

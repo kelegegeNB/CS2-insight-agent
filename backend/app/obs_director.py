@@ -28,7 +28,13 @@ from .demo_parser import (
 )
 from .env_utils import OBSConfig
 from .gsi_ready import gsi_status, is_gsi_ready, reset_gsi_ready, wait_gsi_payload_after
-from .win_cs2_console import ensure_cs2_foreground, find_cs2_hwnd, inject_console_sequence, send_cs2_space_taps
+
+if sys.platform == "win32":
+    from .win_cs2_console import ensure_cs2_foreground, find_cs2_hwnd, inject_console_sequence, send_cs2_space_taps
+elif sys.platform == "linux":
+    from .linux_cs2_console import ensure_cs2_foreground, find_cs2_hwnd, inject_console_sequence, send_cs2_space_taps
+else:
+    from .win_cs2_console import ensure_cs2_foreground, find_cs2_hwnd, inject_console_sequence, send_cs2_space_taps
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +73,23 @@ class CS2NotReadyError(RuntimeError):
 
 
 def is_cs2_running() -> bool:
-    """Return True when CS2 has either a visible window or a live cs2.exe process."""
-    if sys.platform != "win32":
-        return bool(find_cs2_hwnd())
+    """Return True when CS2 has either a visible window or a live process."""
     if find_cs2_hwnd():
         return True
+    if sys.platform == "linux":
+        try:
+            cp = subprocess.run(
+                ["pgrep", "-x", "cs2"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            if cp.stdout.strip():
+                return True
+        except Exception as e:
+            logger.debug("Could not query cs2 via pgrep: %s", e)
+        return False
     try:
         cp = subprocess.run(
             ["tasklist", "/FI", "IMAGENAME eq cs2.exe", "/NH"],
@@ -928,16 +946,26 @@ class OBSDirector:
     @staticmethod
     def _game_root_from_cs2_exe(cs2: Path) -> Optional[Path]:
         """
-        从 .../game/bin/win64/cs2.exe 解析出 game 目录（内含 csgo/）。
-        CS2 对 +playdemo 放在 Temp 等目录外的路径支持很差，应把 .dem 放进 game/csgo/ 再播。
+        从 cs2 可执行文件路径解析出 game 目录（内含 csgo/）。
+
+        Windows: .../game/bin/win64/cs2.exe
+        Linux:   .../game/bin/linuxsteamrt64/cs2
         """
         try:
             c = cs2.resolve()
-            if c.name.lower() != "cs2.exe":
-                return None
-            game = c.parents[2]
-            if (game / "csgo").is_dir() and (game / "bin" / "win64" / "cs2.exe").is_file():
-                return game
+            name_lower = c.name.lower()
+            if sys.platform == "linux":
+                if name_lower != "cs2":
+                    return None
+                game = c.parents[2]
+                if (game / "csgo").is_dir():
+                    return game
+            else:
+                if name_lower != "cs2.exe":
+                    return None
+                game = c.parents[2]
+                if (game / "csgo").is_dir() and (game / "bin" / "win64" / "cs2.exe").is_file():
+                    return game
         except (IndexError, OSError):
             return None
         return None
@@ -967,7 +995,8 @@ class OBSDirector:
             raise FileNotFoundError(f"Demo file not found: {demo_abs}")
         cs2 = Path(self.cs2_path)
         if not cs2.exists():
-            raise FileNotFoundError(f"cs2.exe not found at {self.cs2_path}")
+            cs2_name = "cs2" if sys.platform == "linux" else "cs2.exe"
+            raise FileNotFoundError(f"{cs2_name} not found at {self.cs2_path}")
 
         if is_cs2_running():
             logger.warning("Recording blocked because CS2 is already running")
@@ -981,7 +1010,9 @@ class OBSDirector:
         game_root = self._game_root_from_cs2_exe(cs2)
         if not game_root:
             raise FileNotFoundError(
-                "无法从 cs2.exe 推断 game 目录（应为 .../game/bin/win64/cs2.exe）。请检查侧栏中的 CS2 路径是否指向正版安装。",
+                "无法从 cs2 可执行文件推断 game 目录"
+                "（Windows: .../game/bin/win64/cs2.exe，Linux: .../game/bin/linuxsteamrt64/cs2）。"
+                "请检查侧栏中的 CS2 路径是否指向正版安装。",
             )
 
         csgo_dir = game_root / "csgo"
@@ -1075,6 +1106,7 @@ class OBSDirector:
         logger.info("Launch CS2 cwd=%s cmd=%s", cwd, " ".join(argv))
         creationflags = 0
         stdin = stdout = stderr = None
+        preexec_fn = None
         if sys.platform == "win32":
             creationflags = (
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1083,6 +1115,11 @@ class OBSDirector:
             stdin = subprocess.DEVNULL
             stdout = subprocess.DEVNULL
             stderr = subprocess.DEVNULL
+        elif sys.platform == "linux":
+            stdin = subprocess.DEVNULL
+            stdout = subprocess.DEVNULL
+            stderr = subprocess.DEVNULL
+            preexec_fn = os.setpgrp
         self._cs2_process = subprocess.Popen(
             argv,
             cwd=cwd,
@@ -1092,6 +1129,7 @@ class OBSDirector:
             stderr=stderr,
             close_fds=True,
             creationflags=creationflags,
+            preexec_fn=preexec_fn,
         )
 
     async def _await_gsi_startup_gate(self) -> bool:
@@ -1654,20 +1692,46 @@ class OBSDirector:
     def _kill_cs2(self) -> None:
         """强杀整棵 CS2 进程树并等待窗口真正消失。
 
-        仅 ``Popen.terminate()`` 存在两个致命缺陷：
-        1) Steam/启动器链路下 ``self._cs2_process`` 可能是短命 launcher，
-           真正的 cs2.exe 根本没被杀 → 下一轮 ``find_cs2_hwnd`` 会命中
-           上一次遗留的僵尸窗口；
-        2) 即便杀到本体，窗口从"进程退出"到"hwnd 被销毁"仍有数百毫秒
-           延迟。此期间 ``EnumWindows`` 仍可枚举到旧 hwnd，``PostMessage``
-           向旧队列灌字符 → 表现为第二次录制"龟速输入 / 命令缺字符"。
-        这里用 ``taskkill /F /T`` 递归结束进程树，再轮询确认窗口消失。
-
-        等窗口彻底消失后调用 ``_restore_user_configs``，把录制期可能被 CS2
-        auto-save 到用户 config 文件里的脏 archive cvar 全部回滚回录制前的样子。
+        Windows: 用 taskkill /F /T 递归结束进程树
+        Linux:   用 kill -9 向进程组发送 SIGKILL
         """
         pid = self._cs2_process.pid if self._cs2_process else 0
-        if sys.platform == "win32":
+        if sys.platform == "linux":
+            if pid:
+                try:
+                    os.killpg(os.getpgid(pid), 9)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    try:
+                        subprocess.run(
+                            ["kill", "-9", str(pid)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                    except Exception as e:
+                        logger.warning("kill -9 %s 失败: %s", pid, e)
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if not find_cs2_hwnd() and not is_cs2_running():
+                        break
+                    time.sleep(0.15)
+                if find_cs2_hwnd() or is_cs2_running():
+                    logger.info("Cleaning recorder-owned CS2 residual process before next launch")
+                    try:
+                        subprocess.run(
+                            ["pkill", "-x", "cs2"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                    except Exception as e:
+                        logger.warning("pkill -x cs2 兜底失败: %s", e)
+                    deadline2 = time.monotonic() + 4.0
+                    while time.monotonic() < deadline2 and is_cs2_running():
+                        time.sleep(0.15)
+            else:
+                logger.info("Skip CS2 shutdown: no recorder-owned CS2 process")
+        elif sys.platform == "win32":
             if pid:
                 try:
                     subprocess.run(
@@ -1722,10 +1786,7 @@ class OBSDirector:
             logger.warning("Restore user configs after kill failed: %s", e)
 
     async def _await_cs2_window(self, timeout: float = 45.0) -> bool:
-        """录制前等待 CS2 主窗口出现（便于后续 SendInput 注入 demo_gototick）。"""
-        if sys.platform != "win32":
-            logger.warning("非 Windows 无法自动注入 demo_gototick，tick 跳转已跳过")
-            return True
+        """录制前等待 CS2 主窗口出现（便于后续注入 demo_gototick）。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_abort()
@@ -1962,10 +2023,11 @@ class OBSDirector:
         spectator_name: Optional[str],
         record_started_at_wall: Optional[float],
     ) -> dict:
-        """StopRecord 后对 OBS 输出文件改名：无固定前置等待；最多 5 次尝试，间隔 0.5s，成功即返回。
+        """StopRecord 后对 OBS 输出文件改名并自动转码为 MP4。
 
         WebSocket 已给出 ``outputPath`` 时各轮只尝试该路径（避免录制目录内误选其它成片）；
         仅当 StopRecord 未返回路径时才按录制目录扫描兜底。
+        重命名成功后调用 FFmpeg 将视频转为 MP4 (H.264+AAC)，确保浏览器可直接播放。
         """
         interval = 0.5
         max_attempts = 5
@@ -1982,15 +2044,63 @@ class OBSDirector:
                 path = self._locate_recent_recording_output(record_started_at_wall)
             result = self._rename_recording_output(path, clip, demo_abs, spectator_name)
             if result.get("output_path") and not result.get("rename_error"):
-                return result
+                break
             if attempt < max_attempts:
                 await self._sleep_abortable(interval)
-        logger.warning(
-            "OBS output rename skipped after %d attempts (clip_id=%s)",
-            max_attempts,
-            clip_ref,
-        )
-        return {}
+        else:
+            logger.warning(
+                "OBS output rename skipped after %d attempts (clip_id=%s)",
+                max_attempts,
+                clip_ref,
+            )
+            return result
+
+        mp4_path = await self._auto_convert_to_mp4(result)
+        if mp4_path:
+            result["mp4_path"] = str(mp4_path)
+            result["mp4_filename"] = mp4_path.name
+        return result
+
+    async def _auto_convert_to_mp4(self, rename_result: dict) -> Optional[Path]:
+        """将 OBS 输出文件自动转码为 MP4。"""
+        from .video_processor import check_ffmpeg, convert_to_mp4
+
+        if not check_ffmpeg():
+            logger.info("ffmpeg 不可用，跳过 MP4 自动转码")
+            return None
+
+        output_path_str = rename_result.get("output_path")
+        if not output_path_str:
+            return None
+
+        source = Path(output_path_str)
+        if not source.is_file():
+            return None
+
+        if source.suffix.lower() == ".mp4":
+            try:
+                from .video_processor import get_clips_dir
+                clips_dir = get_clips_dir()
+                dest = clips_dir / source.name
+                if dest.exists() and dest.resolve() != source.resolve():
+                    import uuid
+                    dest = clips_dir / f"{source.stem}_{uuid.uuid4().hex[:6]}{source.suffix}"
+                if source.resolve() != dest.resolve():
+                    shutil.copy2(source, dest)
+                logger.info("MP4 已复制到 clips 目录: %s", dest)
+                return dest
+            except Exception as e:
+                logger.warning("MP4 复制到 clips 目录失败: %s", e)
+                return source
+
+        try:
+            mp4 = await convert_to_mp4(source)
+            if mp4 and mp4.is_file():
+                logger.info("自动转码 MP4 完成: %s", mp4)
+                return mp4
+        except Exception as e:
+            logger.warning("自动转码 MP4 失败: %s", e)
+        return None
 
     @staticmethod
     def _recording_warmup_console_lines(w: RecordingWarmupExtras) -> list[str]:

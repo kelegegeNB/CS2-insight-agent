@@ -9,7 +9,7 @@ import {
   RotateCcw,
   Eye,
   EyeOff,
-  OctagonX,
+  Octagon,
 } from "lucide-react";
 import { useRecordingQueue, BACKEND_DEFAULT_PACING } from "../stores/recordingQueueStore";
 
@@ -821,7 +821,7 @@ export default function RecordingQueueDrawer({
               onClick={() => void onAbortBatch()}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-red-500/50 bg-red-500/10 py-3 text-sm font-bold text-red-300 transition-all hover:border-red-400 hover:bg-red-500/20"
             >
-              <OctagonX className="h-4 w-4 shrink-0" />
+              <Octagon className="h-4 w-4 shrink-0" />
               中止录制
             </button>
           ) : null}
